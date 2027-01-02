@@ -181,4 +181,17 @@ if kill -0 "$holder" 2>/dev/null; then kill "$holder"; fail "the Mac's lock must
 printf '#!/bin/sh\nexit 0\n' > "$h/bin/ps"; chmod +x "$h/bin/ps"   # nobody above it is a worker (on a CI runner somebody is)
 if PATH=$h/bin:$PATH sh "$h/job-started.sh" > "$h/out" 2>&1; then fail "a lock nothing would give back must not be taken"; fi
 has "$h/out" "no Runner.Worker above this hook"
+# The same on Linux, with its own flock: a cancelled job's worker can be ended before it cleans up (kill -9 here), and the lock must be free all the same.
+if command -v flock > /dev/null && [ "$(uname -s)" = Linux ]; then
+  l=$tmp/hook-linux; mkdir -p "$l"; cp scripts/ci-linux/job-started.sh "$l/"; : > "$l/runner-guard.sh"; echo "one at a time" > "$l/heavy.lock"
+  printf '#!/bin/sh\nsh "%s" > "%s" 2>&1 || { echo failed >> "%s"; exit 1; }\necho working >> "%s"\ncat > /dev/null\n' "$l/job-started.sh" "$l/out" "$l/out" "$l/out" > "$l/Runner.Worker"
+  mkfifo "$l/job"; sh "$l/Runner.Worker" < "$l/job" & worker=$!
+  exec 8> "$l/job"
+  for _ in $(seq 100); do grep -q "working\|failed" "$l/out" 2>/dev/null && break; sleep 0.1; done
+  grep -q working "$l/out" || { cat "$l/out" >&2; echo "the Linux job-started hook did not get the free lock" >&2; exit 1; }
+  if flock -n "$l/heavy.lock" true; then fail "Linux: the lock must be held while the job works"; fi
+  kill -9 "$worker"; wait "$worker" 2>/dev/null || true
+  flock -w 10 "$l/heavy.lock" true || fail "Linux: the lock must go with the job's worker, also when that was killed"
+  exec 8>&-
+fi
 echo "runner_setup_test: ok (Linux, macOS$win; job-completed)"
